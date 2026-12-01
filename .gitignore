@@ -1,0 +1,5 @@
+# AoC asks that puzzle inputs not be shared publicly
+inputs/
+
+rust/target/
+cpp/build/
