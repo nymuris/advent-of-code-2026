@@ -120,6 +120,8 @@ CandidateBoard toCandidateBoard(const Mainboard& board) {
 struct Position {
     size_t row;
     size_t column;
+
+    bool operator==(const Position&) const = default;
 };
 
 std::optional<Position> neighbourOf(const CandidateBoard& candidates, Position position, Direction direction) {
@@ -170,19 +172,26 @@ bool sweep(CandidateBoard& candidates) {
     return changed;
 }
 
-Mainboard deduce(Mainboard board) {
-    CandidateBoard candidateBoard = toCandidateBoard(board);
-    while (sweep(candidateBoard)) {}
+CandidateBoard deducedCandidates(const Mainboard& board) {
+    CandidateBoard candidates = toCandidateBoard(board);
+    while (sweep(candidates)) {}
+    return candidates;
+}
 
+Mainboard withDecidedShapes(Mainboard board, const CandidateBoard& candidates) {
     for (size_t row = 0; row < board.size(); ++row) {
         for (size_t column = 0; column < board[row].size(); ++column) {
-            const PossibleShapes& remainingShapes = candidateBoard[row][column];
+            const PossibleShapes& remainingShapes = candidates[row][column];
             if (remainingShapes.size() == 1) {
                 board[row][column] = remainingShapes.front();
             }
         }
     }
     return board;
+}
+
+Mainboard deduce(const Mainboard& board) {
+    return withDecidedShapes(board, deducedCandidates(board));
 }
 
 uint64_t costOf(Tile tile) {
@@ -219,9 +228,178 @@ std::string part1(std::string_view input) {
     return std::to_string(totalCost(deduced));
 }
 
+std::vector<Position> tracePositions(const Mainboard& board) {
+    std::vector<Position> traces;
+    for (size_t row = 0; row < board.size(); ++row) {
+        for (size_t column = 0; column < board[row].size(); ++column) {
+            if (board[row][column] != Tile::Obstruction) traces.push_back({.row = row, .column = column});
+        }
+    }
+    return traces;
+}
+
+std::vector<Position> neighboursOf(const CandidateBoard& candidates, Position position) {
+    std::vector<Position> neighbours;
+    for (Direction direction : kAllDirections) {
+        if (std::optional<Position> neighbour = neighbourOf(candidates, position, direction)) {
+            neighbours.push_back(*neighbour);
+        }
+    }
+    return neighbours;
+}
+
+bool settleFrom(CandidateBoard& candidates, std::vector<Position> pending) {
+    while (!pending.empty()) {
+        Position position = pending.back();
+        pending.pop_back();
+        if (!pruneTile(candidates, position)) continue;
+        if (candidates[position.row][position.column].empty()) return false;
+        std::vector<Position> neighbours = neighboursOf(candidates, position);
+        pending.insert(pending.end(), neighbours.begin(), neighbours.end());
+    }
+    return true;
+}
+
+bool definitelyConnects(const CandidateBoard& candidates, Position position, Direction direction) {
+    const PossibleShapes& shapes = candidates[position.row][position.column];
+    return !shapes.empty() && std::ranges::all_of(shapes, [&](Tile shape) {
+        return connects(shape, direction);
+    });
+}
+
+size_t countDefiniteConnections(const CandidateBoard& candidates, Position position) {
+    return static_cast<size_t>(std::ranges::count_if(kAllDirections, [&](Direction direction) {
+        return definitelyConnects(candidates, position, direction);
+    }));
+}
+
+std::optional<Direction> connectionExcept(const CandidateBoard& candidates, Position position, std::optional<Direction> excluded) {
+    for (Direction direction : kAllDirections) {
+        if (direction != excluded && definitelyConnects(candidates, position, direction)) return direction;
+    }
+    return std::nullopt;
+}
+
+struct Path {
+    std::vector<Position> tiles;
+    bool closed;
+};
+
+Path followPath(const CandidateBoard& candidates, Position start) {
+    Path path{.tiles = {start}, .closed = false};
+    Position current = start;
+    Direction heading = *connectionExcept(candidates, start, std::nullopt);
+    while (true) {
+        current = *neighbourOf(candidates, current, heading);
+        if (current == start) {
+            path.closed = true;
+            return path;
+        }
+        path.tiles.push_back(current);
+        std::optional<Direction> onward = connectionExcept(candidates, current, opposite(heading));
+        if (!onward) return path;
+        heading = *onward;
+    }
+}
+
+std::optional<Direction> directionBetween(const CandidateBoard& candidates, Position from, Position to) {
+    for (Direction direction : kAllDirections) {
+        if (neighbourOf(candidates, from, direction) == to) return direction;
+    }
+    return std::nullopt;
+}
+
+using Side = std::pair<Position, Direction>;
+
+struct LoopFindings {
+    bool hasSmallLoop = false;
+    std::vector<Side> sidesClosingSmallLoops;
+};
+
+void markVisited(std::vector<std::vector<bool>>& visited, const Path& path) {
+    for (Position position : path.tiles) {
+        visited[position.row][position.column] = true;
+    }
+}
+
+LoopFindings findLoops(const CandidateBoard& candidates, const std::vector<Position>& traces) {
+    LoopFindings findings;
+    std::vector<std::vector<bool>> visited(candidates.size(), std::vector<bool>(candidates.front().size(), false));
+
+    for (Position position : traces) {
+        if (visited[position.row][position.column] || countDefiniteConnections(candidates, position) != 1) continue;
+        Path path = followPath(candidates, position);
+        markVisited(visited, path);
+        if (path.tiles.size() == traces.size()) continue;
+        std::optional<Direction> towardStart = directionBetween(candidates, path.tiles.back(), position);
+        if (towardStart) findings.sidesClosingSmallLoops.push_back({path.tiles.back(), *towardStart});
+    }
+
+    for (Position position : traces) {
+        if (visited[position.row][position.column] || countDefiniteConnections(candidates, position) != 2) continue;
+        Path path = followPath(candidates, position);
+        markVisited(visited, path);
+        if (path.closed && path.tiles.size() < traces.size()) findings.hasSmallLoop = true;
+    }
+    return findings;
+}
+
+bool removeShapesConnecting(CandidateBoard& candidates, Position position, Direction direction) {
+    PossibleShapes& shapes = candidates[position.row][position.column];
+    std::erase_if(shapes, [&](Tile shape) { return connects(shape, direction); });
+    return !shapes.empty();
+}
+
+bool forbidConnection(CandidateBoard& candidates, Side side) {
+    auto [position, direction] = side;
+    Position neighbour = *neighbourOf(candidates, position, direction);
+    if (!removeShapesConnecting(candidates, position, direction)) return false;
+    if (!removeShapesConnecting(candidates, neighbour, opposite(direction))) return false;
+    std::vector<Position> pending = neighboursOf(candidates, position);
+    std::vector<Position> neighbourNeighbours = neighboursOf(candidates, neighbour);
+    pending.insert(pending.end(), neighbourNeighbours.begin(), neighbourNeighbours.end());
+    return settleFrom(candidates, pending);
+}
+
+bool applyLoopRule(CandidateBoard& candidates, const std::vector<Position>& traces) {
+    while (true) {
+        LoopFindings findings = findLoops(candidates, traces);
+        if (findings.hasSmallLoop) return false;
+        if (findings.sidesClosingSmallLoops.empty()) return true;
+        for (Side side : findings.sidesClosingSmallLoops) {
+            if (!forbidConnection(candidates, side)) return false;
+        }
+    }
+}
+
+std::optional<Position> firstUndecidedTile(const CandidateBoard& candidates, const std::vector<Position>& traces) {
+    for (Position position : traces) {
+        if (candidates[position.row][position.column].size() > 1) return position;
+    }
+    return std::nullopt;
+}
+
+std::optional<CandidateBoard> completeLoop(CandidateBoard candidates, const std::vector<Position>& traces) {
+    if (!applyLoopRule(candidates, traces)) return std::nullopt;
+
+    std::optional<Position> guess = firstUndecidedTile(candidates, traces);
+    if (!guess) return candidates;
+
+    for (Tile shape : PossibleShapes(candidates[guess->row][guess->column])) {
+        CandidateBoard attempt = candidates;
+        attempt[guess->row][guess->column] = {shape};
+        if (!settleFrom(attempt, neighboursOf(attempt, *guess))) continue;
+        if (std::optional<CandidateBoard> solved = completeLoop(std::move(attempt), traces)) return solved;
+    }
+    return std::nullopt;
+}
+
 std::string part2(std::string_view input) {
-    (void)input;
-    return "TODO";
+    Mainboard board = parseMainboard(input);
+    std::vector<Position> traces = tracePositions(board);
+    std::optional<CandidateBoard> solved = completeLoop(deducedCandidates(board), traces);
+    if (!solved) throw std::runtime_error("no single closed loop exists");
+    return std::to_string(totalCost(withDecidedShapes(board, *solved)));
 }
 
 }  // namespace day09
